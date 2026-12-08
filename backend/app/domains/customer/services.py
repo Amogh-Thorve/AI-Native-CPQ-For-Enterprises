@@ -14,7 +14,8 @@ from backend.app.domains.customer.models import (
 from backend.app.domains.customer.schemas import (
     CustomerCreate, CustomerUpdate, CustomerListResponse,
     ContactCreate, ContactUpdate,
-    CustomerAddressCreate, CustomerAddressUpdate
+    CustomerAddressCreate, CustomerAddressUpdate,
+    CustomerAnalyticsResponse
 )
 from backend.app.core.exceptions import EntityNotFoundError, DomainValidationError
 from backend.app.domains.auth.models import User
@@ -442,3 +443,27 @@ class CustomerService:
             
         await self.get_customer(tenant_id, address.customer_id, current_user=current_user)
         await self.address_repo.delete(tenant_id, address)
+
+    async def get_analytics(
+        self,
+        tenant_id: uuid.UUID,
+        days: Optional[int] = None,
+        status: Optional[str] = None,
+        customer_type: Optional[str] = None,
+        industry: Optional[str] = None,
+        current_user: Optional[Any] = None,
+    ) -> CustomerAnalyticsResponse:
+        """Compute live customer analytics scoped by caller role/tenant."""
+        from backend.app.domains.customer.analytics import compute_customer_analytics
+
+        current_user = await self._resolve_user(current_user)
+        bypass_tenant = await self._should_bypass_tenant(current_user)
+        repo_tenant = None if bypass_tenant else tenant_id
+        return await compute_customer_analytics(
+            db=self.db,
+            tenant_id=repo_tenant,
+            days=days,
+            status=status,
+            customer_type=customer_type,
+            industry=industry,
+        )

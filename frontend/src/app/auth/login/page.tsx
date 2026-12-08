@@ -6,6 +6,7 @@ import { z } from "zod";
 import Link from "next/link";
 import { Loader2, AlertCircle } from "lucide-react";
 import { useLogin } from "@/hooks/useAuth";
+import { errorMessage } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 // ─── Form validation schema ───────────────────────────────────────────────────
@@ -58,7 +59,7 @@ export default function LoginPage() {
           <div className="flex items-center gap-3 px-4 py-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700">
             <AlertCircle size={16} className="shrink-0 text-rose-600" />
             <span>
-              {(login.error as { detail?: string }).detail ?? "Login failed. Please try again."}
+              {errorMessage(login.error, "Login failed. Please try again.")}
             </span>
           </div>
         )}

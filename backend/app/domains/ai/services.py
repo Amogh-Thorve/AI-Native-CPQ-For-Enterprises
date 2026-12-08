@@ -1,12 +1,21 @@
+import json
 import logging
 from decimal import Decimal
-from typing import Any, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import settings
 from backend.app.core.exceptions import EntityNotFoundError
+from backend.app.domains.ai.llm import (
+    Message,
+    OllamaProvider,
+    OpenAICompatibleProvider,
+    ProviderError,
+    check_ollama_models,
+)
+from backend.app.domains.ai.retrieval import count_indexed_documents
 from backend.app.domains.ai.schemas import (
     AIStatusResponse,
     CustomerSummaryRequest, CustomerSummaryResponse,
@@ -49,46 +58,177 @@ class AIService:
 
     # ── LLM plumbing ────────────────────────────────────────────────────────────
     def status(self) -> AIStatusResponse:
-        return AIStatusResponse(gemini_configured=bool(settings.GEMINI_API_KEY), model=settings.GEMINI_MODEL)
+        provider_pref = (settings.LLM_PROVIDER or "none").lower()
+        active_model = settings.LLM_MODEL or (
+            settings.OLLAMA_MODEL if provider_pref == "ollama" else settings.GEMINI_MODEL
+        )
+        return AIStatusResponse(
+            gemini_configured=bool(settings.GEMINI_API_KEY),
+            model=active_model,
+            provider=provider_pref,
+            embedding_model=settings.EMBEDDING_MODEL,
+            web_search_enabled=settings.WEB_SEARCH_ENABLED,
+        )
 
-    async def _generate(self, instruction: str, facts: str) -> Optional[str]:
-        """Returns Gemini's text, or None when unavailable/failed (callers then use the rules fallback)."""
+    async def astatus(self) -> AIStatusResponse:
+        local_models = await check_ollama_models(settings.OLLAMA_BASE_URL)
+        indexed_docs = await count_indexed_documents(self.db)
+        pref = (settings.LLM_PROVIDER or "none").lower()
+
+        chosen_provider = "rules"
+        chosen_model = settings.LLM_MODEL or settings.OLLAMA_MODEL
+        if pref == "ollama" or (pref in ("none", "auto") and local_models):
+            if local_models:
+                chosen_provider = "ollama"
+                target = settings.LLM_MODEL or settings.OLLAMA_MODEL
+                chosen_model = target if target in local_models else local_models[0]
+        elif pref == "openai_compatible" and settings.LLM_BASE_URL:
+            chosen_provider = "openai_compatible"
+            chosen_model = settings.LLM_MODEL or "local-model"
+        elif settings.GEMINI_API_KEY and pref in ("gemini", "auto", "none"):
+            chosen_provider = "gemini"
+            chosen_model = settings.GEMINI_MODEL
+
+        return AIStatusResponse(
+            gemini_configured=bool(settings.GEMINI_API_KEY),
+            model=chosen_model,
+            provider=chosen_provider,
+            local_ollama_ready=bool(local_models),
+            local_models=local_models,
+            embedding_model=settings.EMBEDDING_MODEL,
+            indexed_documents=indexed_docs,
+            web_search_enabled=settings.WEB_SEARCH_ENABLED,
+        )
+
+    async def _resolve_chat_provider(self) -> Tuple[Optional[OpenAICompatibleProvider], str]:
+        pref = (settings.LLM_PROVIDER or "none").lower()
+        if pref == "openai_compatible" and settings.LLM_BASE_URL:
+            return OpenAICompatibleProvider(
+                base_url=settings.LLM_BASE_URL,
+                model=settings.LLM_MODEL or settings.OLLAMA_MODEL,
+            ), "local"
+
+        if pref in ("ollama", "auto", "none"):
+            local_models = await check_ollama_models(settings.OLLAMA_BASE_URL)
+            if local_models:
+                target = settings.LLM_MODEL or settings.OLLAMA_MODEL
+                model_name = target if target in local_models else local_models[0]
+                return OllamaProvider(base_url=settings.OLLAMA_BASE_URL, model=model_name), "ollama"
+        return None, "rules"
+
+    async def _call_gemini(self, prompt: str, *, temperature: float = 0.3, json_mode: bool = False) -> Optional[str]:
         if not settings.GEMINI_API_KEY:
             return None
         try:
             from google import genai
             from google.genai import types
+
             client = genai.Client(api_key=settings.GEMINI_API_KEY)
+            cfg_kwargs: Dict[str, Any] = {"temperature": temperature, "max_output_tokens": 900}
+            if json_mode:
+                cfg_kwargs["response_mime_type"] = "application/json"
             resp = await client.aio.models.generate_content(
                 model=settings.GEMINI_MODEL,
-                contents=f"{instruction}\n\nFACTS (authoritative, do not invent numbers beyond these):\n{facts}",
-                config=types.GenerateContentConfig(temperature=0.3, max_output_tokens=900),
+                contents=prompt,
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             text = (resp.text or "").strip()
             return text or None
         except Exception as exc:
-            logger.warning("Gemini call failed, using rules fallback: %s", exc)
+            logger.warning("Gemini call failed, falling back: %s", exc)
             return None
+
+    async def _generate_with_source(
+        self,
+        instruction: str,
+        facts: str,
+        *,
+        history: Optional[List[Message]] = None,
+    ) -> Tuple[Optional[str], str]:
+        """Try local Ollama/OpenAI-compatible first, then optional Gemini fallback."""
+        pref = (settings.LLM_PROVIDER or "none").lower()
+        local_provider, source_name = await self._resolve_chat_provider()
+        if local_provider is not None and pref != "gemini":
+            try:
+                msgs = [
+                    Message("system", instruction),
+                    *(history or []),
+                    Message("user", f"FACTS (authoritative, do not invent numbers beyond these):\n{facts}"),
+                ]
+                resp = await local_provider.generate(msgs, [], temperature=0.2)
+                if resp.text:
+                    return resp.text, source_name
+            except ProviderError as exc:
+                logger.warning("Local provider call failed, falling back: %s", exc)
+
+        if pref == "gemini" or settings.LLM_AUTO_FALLBACK:
+            gem = await self._call_gemini(
+                f"{instruction}\n\nFACTS (authoritative, do not invent numbers beyond these):\n{facts}",
+                temperature=0.3,
+            )
+            if gem:
+                return gem, "gemini"
+        return None, "rules"
+
+    async def _generate_json_with_source(self, instruction: str, facts: str) -> Tuple[Optional[dict], str]:
+        pref = (settings.LLM_PROVIDER or "none").lower()
+        local_provider, source_name = await self._resolve_chat_provider()
+        if local_provider is not None and pref != "gemini":
+            try:
+                msgs = [
+                    Message("system", instruction + " Return ONLY valid JSON with no markdown fences."),
+                    Message("user", f"INPUT:\n{facts}"),
+                ]
+                resp = await local_provider.generate(msgs, [], temperature=0.0)
+                raw = resp.text.strip()
+                if raw.startswith("```"):
+                    raw = raw.strip("`")
+                    if raw.lower().startswith("json"):
+                        raw = raw[4:].strip()
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return data, source_name
+            except Exception as exc:
+                logger.warning("Local JSON call failed, falling back: %s", exc)
+
+        if pref == "gemini" or settings.LLM_AUTO_FALLBACK:
+            gem = await self._call_gemini(f"{instruction}\n\nINPUT:\n{facts}", temperature=0.0, json_mode=True)
+            if gem:
+                try:
+                    data = json.loads(gem)
+                    if isinstance(data, dict):
+                        return data, "gemini"
+                except Exception:
+                    pass
+        return None, "rules"
+
+    async def _generate_stream_with_source(
+        self,
+        instruction: str,
+        facts: str,
+        *,
+        history: Optional[List[Message]] = None,
+    ) -> Tuple[Optional[AsyncIterator[str]], str]:
+        pref = (settings.LLM_PROVIDER or "none").lower()
+        local_provider, source_name = await self._resolve_chat_provider()
+        if local_provider is not None and pref != "gemini":
+            msgs = [
+                Message("system", instruction),
+                *(history or []),
+                Message("user", f"FACTS (authoritative, do not invent numbers beyond these):\n{facts}"),
+            ]
+            return local_provider.generate_stream(msgs, temperature=0.2), source_name
+        return None, "rules"
+
+    async def _generate(self, instruction: str, facts: str) -> Optional[str]:
+        """Returns LLM text (Ollama/local preferred, Gemini fallback), or None when unavailable."""
+        text, _ = await self._generate_with_source(instruction, facts)
+        return text
 
     async def _generate_json(self, instruction: str, facts: str) -> Optional[dict]:
         """Like _generate but requests strict JSON; returns None when unavailable or unparsable."""
-        if not settings.GEMINI_API_KEY:
-            return None
-        try:
-            import json
-            from google import genai
-            from google.genai import types
-            client = genai.Client(api_key=settings.GEMINI_API_KEY)
-            resp = await client.aio.models.generate_content(
-                model=settings.GEMINI_MODEL,
-                contents=f"{instruction}\n\nINPUT:\n{facts}",
-                config=types.GenerateContentConfig(temperature=0.0, response_mime_type="application/json"),
-            )
-            data = json.loads((resp.text or "").strip())
-            return data if isinstance(data, dict) else None
-        except Exception as exc:
-            logger.warning("Gemini JSON call failed, using rules fallback: %s", exc)
-            return None
+        data, _ = await self._generate_json_with_source(instruction, facts)
+        return data
 
     @staticmethod
     def _can_see_margin(user: User) -> bool:
@@ -136,11 +276,11 @@ class AIService:
             *metrics,
             "Top products: " + (", ".join(f"{n} (x{c})" for n, c in top) or "none yet"),
         ])
-        llm = await self._generate(
+        llm, source = await self._generate_with_source(
             "You are a CPQ sales copilot. Write a 3-4 sentence account briefing for a sales rep about this customer: "
             "relationship state, revenue, open opportunities and one concrete next action. Plain text, no markdown.", facts)
         if llm:
-            return CustomerSummaryResponse(customer_id=customer.id, summary_text=llm, key_metrics=metrics, source="gemini")
+            return CustomerSummaryResponse(customer_id=customer.id, summary_text=llm, key_metrics=metrics, source=source)
 
         parts = [f"{name} is a {str(customer.status).lower()} {customer.industry or 'business'} account."]
         if quotes:
@@ -180,12 +320,12 @@ class AIService:
             "Lines:", *lines,
             "Approvals: " + ("; ".join(approvals) if approvals else "none required/triggered"),
         ])
-        llm = await self._generate(
+        llm, source = await self._generate_with_source(
             "You are a CPQ analyst. Return two short paragraphs separated by a line containing only '---'. "
             "First: what the quote contains and its total. Second: pricing/discount/margin/approval risks and a recommended next step. Plain text.", facts)
         if llm:
             first, _, second = llm.partition("---")
-            return QuoteSummaryResponse(quote_id=quote.id, summary_text=first.strip(), explanation=(second or first).strip(), source="gemini")
+            return QuoteSummaryResponse(quote_id=quote.id, summary_text=first.strip(), explanation=(second or first).strip(), source=source)
 
         recurring = sum((i.total_price for i in quote.items if i.billing_type == "MRC"), Decimal(0))
         summary = (f"Quote {quote.quote_number} v{quote.version} has {len(quote.items)} line(s) totalling {_money(quote.total_amount, cur)}"
@@ -222,11 +362,11 @@ class AIService:
             f"Quote {quote.quote_number}: total {_money(quote.total_amount, cur)}, valid until {quote.valid_until.date() if quote.valid_until else 'n/a'}",
             "Items:", item_lines, "The PDF proposal is attached.",
         ])
-        llm = await self._generate(
+        llm, source = await self._generate_with_source(
             "Write the body of a concise sales email (no subject line) that accompanies the attached proposal PDF. "
             "Greet the recipient by first name, summarise the offer in 2-3 sentences, mention validity, invite questions, sign with the sender name. Plain text.", facts)
         if llm:
-            return EmailDraftResponse(quote_id=quote.id, subject=subject, body=llm, recipient=recipient, source="gemini")
+            return EmailDraftResponse(quote_id=quote.id, subject=subject, body=llm, recipient=recipient, source=source)
 
         valid = f" This proposal is valid until {quote.valid_until.strftime('%d %b %Y')}." if quote.valid_until else ""
         body = (f"Hello {greeting_name},\n\nThank you for the opportunity. Please find attached proposal {quote.quote_number} "
@@ -290,10 +430,10 @@ class AIService:
             return ProductRecommendationResponse(reasoning="Not enough quote history yet to make data-driven recommendations.")
         facts = f"Customer {customer.display_name or customer.legal_name} already has {len(owned)} product(s). Candidates:\n" + \
             "\n".join(f"- {r.name} ({r.sku}), {r.currency} {r.base_price:,.2f}: {r.reason}" for r in recs)
-        llm = await self._generate("In 2-3 sentences explain to a sales rep why these cross-sell candidates make sense and which to lead with. Plain text.", facts)
+        llm, source = await self._generate_with_source("In 2-3 sentences explain to a sales rep why these cross-sell candidates make sense and which to lead with. Plain text.", facts)
         reasoning = llm or (f"Based on co-occurrence across {sum(r.score for r in recs)} historical quote line(s), "
                             f"lead with {recs[0].name}: {recs[0].reason}")
         return ProductRecommendationResponse(
             recommended_product_ids=[r.product_id for r in recs], recommendations=recs, reasoning=reasoning,
-            source="gemini" if llm else "rules",
+            source=source if llm else "rules",
         )

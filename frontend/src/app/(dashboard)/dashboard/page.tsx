@@ -3,8 +3,9 @@
 import React from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, ArrowRight, CheckCircle, FileText, TrendingUp, Users } from "lucide-react";
+import { AlertTriangle, ArrowRight, BarChart3, CheckCircle, FileText, TrendingUp, Users } from "lucide-react";
 import { api, errorMessage } from "@/lib/api";
+import { useAuth } from "@/hooks/useAuth";
 import {
   Button,
   Card,
@@ -83,6 +84,9 @@ function RankList({ title, rows }: { title: string; rows: { name: string; value:
 }
 
 export default function DashboardHome() {
+  const { user } = useAuth();
+  const canViewCustomerAnalytics =
+    user?.role === "manager" || user?.role === "executive" || user?.role === "admin";
   const { data, isLoading, error } = useQuery<Dashboard>({
     queryKey: ["dashboard"],
     queryFn: () => api.get<Dashboard>("/analytics/dashboard"),
@@ -97,11 +101,20 @@ export default function DashboardHome() {
         title="Workspace Overview"
         description="Live pipeline, approvals and revenue from your quotes."
         actions={
-          <Link href="/quotes">
-            <Button variant="primary" icon={<ArrowRight size={14} />} iconPosition="right">
-              Go to quotes
-            </Button>
-          </Link>
+          <>
+            {canViewCustomerAnalytics && (
+              <Link href="/customers/analytics">
+                <Button variant="secondary" icon={<BarChart3 size={14} />}>
+                  Customer Analytics
+                </Button>
+              </Link>
+            )}
+            <Link href="/quotes">
+              <Button variant="primary" icon={<ArrowRight size={14} />} iconPosition="right">
+                Go to quotes
+              </Button>
+            </Link>
+          </>
         }
       />
 

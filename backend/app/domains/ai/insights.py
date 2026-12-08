@@ -4,14 +4,20 @@ Deal intelligence and the pipeline copilot.
 Win probability and discount guidance are computed from the organisation's real decided quotes
 (accepted vs rejected/expired), not from a model guess; the LLM, when configured, only narrates.
 """
+import json
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.config import settings
+from backend.app.domains.ai.llm import Message
+from backend.app.domains.ai.retrieval import hybrid_search
+from backend.app.domains.ai.web import search_web_grounding, should_search_web
 from backend.app.domains.approval.models import ApprovalPolicy, ApprovalRequest, ApprovalStatus
 from backend.app.domains.auth.models import User
 from backend.app.domains.customer.models import Contact
@@ -65,14 +71,35 @@ class DealInsights(BaseModel):
     source: str
 
 
+class CopilotCitation(BaseModel):
+    id: str
+    source: str  # "db" | "web"
+    entity_type: Optional[str] = None
+    title: str
+    href: Optional[str] = None
+    url: Optional[str] = None
+    snippet: str = ""
+    signals: List[str] = []
+
+
+class AskTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
 class AskRequest(BaseModel):
     question: str
+    history: List[AskTurn] = Field(default_factory=list, max_length=16)
+    web_mode: Literal["auto", "on", "off"] = "auto"
 
 
 class AskResponse(BaseModel):
     answer: str
     source: str
     facts: Dict[str, Any] = {}
+    citations: List[CopilotCitation] = []
+    web_used: bool = False
+    latency_ms: float = 0.0
 
 
 async def deal_insights(ai, quote_id: int, user: User) -> DealInsights:
@@ -157,11 +184,11 @@ async def deal_insights(ai, quote_id: int, user: User) -> DealInsights:
         f"Customer history: {cust_won} won of {len(cust_decided)} decided",
         "Risks: " + ("; ".join(risks) or "none"), "Actions: " + ("; ".join(actions) or "none"),
     ])
-    llm = await ai._generate(
+    llm, source = await ai._generate_with_source(
         "Write 2-3 plain-text sentences for a sales rep: how likely this deal is to close, the main risk, and the single best next step. "
         "Use only the numbers provided.", facts)
     if llm:
-        narrative, source = llm, "gemini"
+        narrative = llm
     else:
         source = "rules"
         if probability is None:
@@ -176,8 +203,7 @@ async def deal_insights(ai, quote_id: int, user: User) -> DealInsights:
     )
 
 
-async def ask(ai, question: str, user: User) -> AskResponse:
-    """Pipeline Q&A grounded in the quotes the caller may see."""
+async def _prepare_ask_context(ai, question: str, user: User, web_mode: str = "auto"):
     db: AsyncSession = ai.db
     quotes = await ai.quote_service.list_quotes(limit=100, current_user=user)
     now = datetime.now(timezone.utc)
@@ -187,50 +213,202 @@ async def ask(ai, question: str, user: User) -> AskResponse:
 
     def row(q: Quote) -> Dict[str, Any]:
         d: Dict[str, Any] = {
-            "quote": q.quote_number, "customer": (q.customer.display_name or q.customer.legal_name) if q.customer else None,
-            "status": _sv(q.status), "total": float(q.total_amount), "peak_discount_pct": round(_peak_discount(q), 1),
+            "quote": q.quote_number,
+            "customer": (q.customer.display_name or q.customer.legal_name) if q.customer else None,
+            "status": _sv(q.status),
+            "total": float(q.total_amount),
+            "peak_discount_pct": round(_peak_discount(q), 1),
             "days_to_expiry": (q.valid_until - now).days if q.valid_until else None,
         }
         if show_margin and q.margin_percentage is not None:
             d["margin_pct"] = float(q.margin_percentage)
         return d
 
-    pending = (await db.execute(select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.status == ApprovalStatus.PENDING.value))).scalar() or 0
+    pending = (
+        await db.execute(select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.status == ApprovalStatus.PENDING.value))
+    ).scalar() or 0
     by_cust: Dict[str, float] = {}
     for q in open_q + won_q:
         name = (q.customer.display_name or q.customer.legal_name) if q.customer else f"#{q.customer_id}"
         by_cust[name] = by_cust.get(name, 0) + float(q.total_amount)
+
     facts: Dict[str, Any] = {
-        "open_pipeline_total": round(sum(float(q.total_amount) for q in open_q), 2), "open_quotes": len(open_q),
-        "won_revenue": round(sum(float(q.total_amount) for q in won_q), 2), "won_quotes": len(won_q),
+        "open_pipeline_total": round(sum(float(q.total_amount) for q in open_q), 2),
+        "open_quotes": len(open_q),
+        "won_revenue": round(sum(float(q.total_amount) for q in won_q), 2),
+        "won_quotes": len(won_q),
         "pending_approvals": int(pending),
         "top_customers": sorted(by_cust.items(), key=lambda kv: -kv[1])[:5],
-        "open_quote_list": [row(q) for q in sorted(open_q, key=lambda q: q.updated_at, reverse=True)[:25]],
+        "open_quote_list": [row(q) for q in sorted(open_q, key=lambda q: q.updated_at, reverse=True)[:15]],
     }
-    import json
-    llm = await ai._generate(
-        "You are a CPQ sales copilot. Answer the user's question in 1-4 sentences using ONLY the JSON facts. "
-        "If the facts cannot answer it, say so. Quote numbers and currency amounts exactly as given. Plain text.",
-        f"QUESTION: {question}\nFACTS: {json.dumps(facts, default=str)}")
-    if llm:
-        return AskResponse(answer=llm, source="gemini", facts=facts)
 
+    # 3-signal hybrid retrieval across all indexed CPQ entities (RBAC-scoped)
+    retrieved = await hybrid_search(db, question, user, top_k=8)
+    citations: List[CopilotCitation] = []
+    retrieved_lines: List[str] = []
+    for idx, hit in enumerate(retrieved, start=1):
+        cid = f"DB-{idx}"
+        retrieved_lines.append(f"[{cid}] ({hit.entity_type}) {hit.title}: {hit.content[:380]}")
+        citations.append(
+            CopilotCitation(
+                id=cid,
+                source="db",
+                entity_type=hit.entity_type,
+                title=hit.title,
+                href=hit.href,
+                snippet=hit.content[:240],
+                signals=hit.signals,
+            )
+        )
+
+    # Free online web grounding when enabled & triggered
+    web_lines: List[str] = []
+    web_used = False
+    if settings.WEB_SEARCH_ENABLED and should_search_web(question, web_mode):
+        web_hits = await search_web_grounding(question, max_results=3, fetch_pages=2)
+        if web_hits:
+            web_used = True
+            for idx, wh in enumerate(web_hits, start=1):
+                wid = f"WEB-{idx}"
+                body = wh.extracted_text or wh.snippet
+                web_lines.append(f"[{wid}] {wh.title} ({wh.domain}): {body[:450]}")
+                citations.append(
+                    CopilotCitation(
+                        id=wid,
+                        source="web",
+                        entity_type="web",
+                        title=f"{wh.title} ({wh.domain})",
+                        url=wh.url,
+                        snippet=wh.snippet[:240],
+                        signals=["web"],
+                    )
+                )
+
+    instruction = (
+        "You are an enterprise CPQ sales copilot. Answer concisely and accurately using ONLY the provided "
+        "INTERNAL_PIPELINE_KPIS, RETRIEVED_CPQ_RECORDS ([DB-x]), and WEB_RESEARCH ([WEB-x]). "
+        "Never invent numbers or prices. Cite supporting records inline as [DB-1] or [WEB-1] when referencing them. "
+        "If facts are missing, state what is missing plainly."
+    )
+    context_blob = (
+        f"QUESTION: {question}\n\n"
+        f"INTERNAL_PIPELINE_KPIS: {json.dumps(facts, default=str)}\n\n"
+        f"RETRIEVED_CPQ_RECORDS:\n" + ("\n".join(retrieved_lines) if retrieved_lines else "None matched.") + "\n\n"
+        f"WEB_RESEARCH:\n" + ("\n".join(web_lines) if web_lines else "Not queried / offline.")
+    )
+    return facts, citations, web_used, instruction, context_blob
+
+
+def _rules_ask_fallback(question: str, facts: Dict[str, Any], citations: List[CopilotCitation]) -> str:
     ql = question.lower()
     usd = lambda v: f"${v:,.2f}"
     if any(k in ql for k in ("expir", "closing", "due", "deadline", "lapse")):
-        soon = sorted([r for r in facts["open_quote_list"] if r["days_to_expiry"] is not None and r["days_to_expiry"] <= 14], key=lambda r: r["days_to_expiry"])
-        ans = ("Quotes expiring within 14 days: " + "; ".join(f"{r['quote']} ({r['customer']}, {r['days_to_expiry']}d)" for r in soon)) if soon else "No open quotes expire within the next 14 days."
-    elif "approv" in ql:
-        ans = f"There are {facts['pending_approvals']} pending approval request(s)."
-    elif any(k in ql for k in ("won", "revenue", "closed")):
-        ans = f"Won revenue is {usd(facts['won_revenue'])} across {facts['won_quotes']} accepted quote(s)."
-    elif any(k in ql for k in ("top", "best", "biggest", "largest")) and "customer" in ql:
-        ans = "Top customers by open and won value: " + "; ".join(f"{n} ({usd(v)})" for n, v in facts["top_customers"]) if facts["top_customers"] else "No quote value recorded yet."
-    elif any(k in ql for k in ("discount",)):
+        soon = sorted(
+            [r for r in facts["open_quote_list"] if r["days_to_expiry"] is not None and r["days_to_expiry"] <= 14],
+            key=lambda r: r["days_to_expiry"],
+        )
+        return (
+            "Quotes expiring within 14 days: "
+            + "; ".join(f"{r['quote']} ({r['customer']}, {r['days_to_expiry']}d)" for r in soon)
+        ) if soon else "No open quotes expire within the next 14 days."
+    if "approv" in ql and not any(c.source == "web" for c in citations):
+        return f"There are {facts['pending_approvals']} pending approval request(s)."
+    if any(k in ql for k in ("won", "revenue", "closed")) and not any(c.source == "web" for c in citations):
+        return f"Won revenue is {usd(facts['won_revenue'])} across {facts['won_quotes']} accepted quote(s)."
+    if any(k in ql for k in ("top", "best", "biggest", "largest")) and "customer" in ql:
+        return (
+            "Top customers by open and won value: " + "; ".join(f"{n} ({usd(v)})" for n, v in facts["top_customers"])
+        ) if facts["top_customers"] else "No quote value recorded yet."
+    if any(k in ql for k in ("discount",)):
         deep = sorted(facts["open_quote_list"], key=lambda r: -r["peak_discount_pct"])[:3]
-        ans = ("Deepest discounts on open quotes: " + "; ".join(f"{r['quote']} {r['peak_discount_pct']}%" for r in deep)) if deep else "No open quotes."
-    else:
-        ans = (f"Open pipeline is {usd(facts['open_pipeline_total'])} across {facts['open_quotes']} quote(s); won revenue is "
-               f"{usd(facts['won_revenue'])}; {facts['pending_approvals']} approval(s) are pending. "
-               "(Free-form questions need a Gemini API key; try asking about expiring quotes, approvals, revenue, top customers or discounts.)")
-    return AskResponse(answer=ans, source="rules", facts=facts)
+        return ("Deepest discounts on open quotes: " + "; ".join(f"{r['quote']} {r['peak_discount_pct']}%" for r in deep)) if deep else "No open quotes."
+
+    parts = [
+        f"Open pipeline is {usd(facts['open_pipeline_total'])} across {facts['open_quotes']} quote(s); "
+        f"won revenue is {usd(facts['won_revenue'])}; {facts['pending_approvals']} approval(s) are pending."
+    ]
+    db_hits = [c for c in citations if c.source == "db"][:3]
+    web_hits = [c for c in citations if c.source == "web"][:2]
+    if db_hits:
+        parts.append("Matching CPQ records: " + "; ".join(f"[{c.id}] {c.title}" for c in db_hits) + ".")
+    if web_hits:
+        parts.append("Web sources: " + "; ".join(f"[{c.id}] {c.title}: {c.snippet[:120]}" for c in web_hits) + ".")
+    return "\n\n".join(parts)
+
+
+async def ask(
+    ai,
+    question: str,
+    user: User,
+    *,
+    history: Optional[List[AskTurn]] = None,
+    web_mode: str = "auto",
+) -> AskResponse:
+    """Hybrid-retrieval + optional web-grounded Q&A scoped to caller permissions."""
+    started = time.perf_counter()
+    facts, citations, web_used, instruction, context_blob = await _prepare_ask_context(ai, question, user, web_mode)
+    msg_history = [Message(role=t.role, content=t.content) for t in (history or [])]
+
+    llm, source = await ai._generate_with_source(instruction, context_blob, history=msg_history)
+    if llm:
+        return AskResponse(
+            answer=llm,
+            source=source,
+            facts=facts,
+            citations=citations,
+            web_used=web_used,
+            latency_ms=round((time.perf_counter() - started) * 1000, 1),
+        )
+
+    ans = _rules_ask_fallback(question, facts, citations)
+    return AskResponse(
+        answer=ans,
+        source="rules",
+        facts=facts,
+        citations=citations,
+        web_used=web_used,
+        latency_ms=round((time.perf_counter() - started) * 1000, 1),
+    )
+
+
+async def ask_stream(
+    ai,
+    question: str,
+    user: User,
+    *,
+    history: Optional[List[AskTurn]] = None,
+    web_mode: str = "auto",
+) -> AsyncIterator[str]:
+    """Yields SSE events: meta -> delta* -> done."""
+    started = time.perf_counter()
+    facts, citations, web_used, instruction, context_blob = await _prepare_ask_context(ai, question, user, web_mode)
+    msg_history = [Message(role=t.role, content=t.content) for t in (history or [])]
+
+    stream, source = await ai._generate_stream_with_source(instruction, context_blob, history=msg_history)
+    meta_payload = {
+        "source": source,
+        "web_used": web_used,
+        "citations": [c.model_dump() for c in citations],
+    }
+    yield f"event: meta\ndata: {json.dumps(meta_payload)}\n\n"
+
+    if stream is not None:
+        emitted = False
+        try:
+            async for delta in stream:
+                emitted = True
+                yield f"event: delta\ndata: {json.dumps({'text': delta})}\n\n"
+        except Exception:
+            if not emitted:
+                stream = None
+
+        if emitted:
+            yield f"event: done\ndata: {json.dumps({'source': source, 'latency_ms': round((time.perf_counter() - started) * 1000, 1)})}\n\n"
+            return
+
+    # Fallback (Gemini or deterministic rules)
+    llm, fallback_source = await ai._generate_with_source(instruction, context_blob, history=msg_history)
+    text = llm or _rules_ask_fallback(question, facts, citations)
+    final_source = fallback_source if llm else "rules"
+    yield f"event: delta\ndata: {json.dumps({'text': text})}\n\n"
+    yield f"event: done\ndata: {json.dumps({'source': final_source, 'latency_ms': round((time.perf_counter() - started) * 1000, 1)})}\n\n"

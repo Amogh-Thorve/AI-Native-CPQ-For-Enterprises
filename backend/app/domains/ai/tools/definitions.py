@@ -255,3 +255,44 @@ TOOLS: List[Tool] = [
 ]
 
 TOOL_BY_NAME = {t.name: t for t in TOOLS}
+
+
+async def hybrid_retrieve_tool(ctx: ToolContext, a: s.HybridRetrieveIn) -> s.HybridRetrieveOut:
+    from backend.app.domains.ai.retrieval import hybrid_search
+
+    hits = await hybrid_search(ctx.db, a.query, ctx.user, top_k=a.top_k)
+    return s.HybridRetrieveOut(
+        hits=[
+            s.HybridHitOut(
+                entity_type=h.entity_type,
+                entity_id=h.entity_id,
+                title=h.title,
+                snippet=h.content[:280],
+                href=h.href,
+                score=h.score,
+                signals=h.signals,
+            )
+            for h in hits
+        ]
+    )
+
+
+async def web_search_tool(ctx: ToolContext, a: s.WebSearchIn) -> s.WebSearchOut:
+    from backend.app.core.config import settings
+    from backend.app.domains.ai.web import search_web_grounding
+
+    if not settings.WEB_SEARCH_ENABLED:
+        return s.WebSearchOut(results=[])
+    hits = await search_web_grounding(a.query, max_results=a.max_results, fetch_pages=1)
+    return s.WebSearchOut(
+        results=[s.WebHitOut(title=h.title, domain=h.domain, url=h.url, snippet=h.snippet) for h in hits]
+    )
+
+
+EXTENDED_TOOLS: List[Tool] = TOOLS + [
+    Tool("hybrid_retrieve", "Search across products, customers, quotes, orders, and approval policies using hybrid lexical+fuzzy+semantic retrieval.",
+         "quotes.read", s.HybridRetrieveIn, s.HybridRetrieveOut, hybrid_retrieve_tool),
+    Tool("web_search", "Search the public web for live company, competitor, or compliance intelligence.",
+         "quotes.read", s.WebSearchIn, s.WebSearchOut, web_search_tool),
+]
+EXTENDED_TOOL_BY_NAME = {t.name: t for t in EXTENDED_TOOLS}

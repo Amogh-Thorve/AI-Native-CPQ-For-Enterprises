@@ -19,7 +19,8 @@ import {
   Search,
   LogOut,
   ChevronDown,
-  Sparkles
+  Sparkles,
+  BarChart3
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
@@ -58,9 +59,15 @@ export default function DashboardLayout({
   const [searchQuery, setSearchQuery] = useState("");
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
 
+  const canViewCustomerAnalytics =
+    user?.role === "manager" || user?.role === "executive" || user?.role === "admin";
+
   const mainLinks = [
     { href: "/dashboard", label: "Dashboard", icon: <LayoutDashboard size={17} /> },
     { href: "/customers", label: "Customers", icon: <Users size={17} /> },
+    ...(canViewCustomerAnalytics
+      ? [{ href: "/customers/analytics", label: "Analytics", icon: <BarChart3 size={17} /> }]
+      : []),
     { href: "/catalog", label: "Product Catalog", icon: <BookOpen size={17} /> },
     { href: "/configuration", label: "Product Config", icon: <Sliders size={17} /> },
     { href: "/pricing", label: "Pricing Engine", icon: <DollarSign size={17} /> },
@@ -174,15 +181,21 @@ export default function DashboardLayout({
       <aside className="w-60 bg-canvas-soft border-r border-hairline flex flex-col fixed inset-y-0 left-0 top-[72px] z-20">
         {/* Navigation Links */}
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-          {mainLinks.map((link) => (
-            <NavLink
-              key={link.label}
-              href={link.href}
-              label={link.label}
-              icon={link.icon}
-              active={pathname.startsWith(link.href)}
-            />
-          ))}
+          {mainLinks.map((link) => {
+            const isActive =
+              link.href === "/customers"
+                ? pathname === "/customers"
+                : pathname.startsWith(link.href);
+            return (
+              <NavLink
+                key={link.label}
+                href={link.href}
+                label={link.label}
+                icon={link.icon}
+                active={isActive}
+              />
+            );
+          })}
         </nav>
 
         {/* Bottom System Links */}

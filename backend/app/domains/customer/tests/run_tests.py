@@ -11,12 +11,14 @@ from backend.app.domains.customer.tests.test_customer_foundation import (
     run_async_integration_tests
 )
 from backend.app.domains.customer.tests.test_customer_rbac import run_rbac_tests
+from backend.app.domains.customer.tests.test_customer_analytics import run_analytics_tests
 
 
 
 async def run_all_async_tests():
     await run_async_integration_tests()
     await run_rbac_tests()
+    await run_analytics_tests()
 
 if __name__ == "__main__":
     print("Running Customer Management module tests...")

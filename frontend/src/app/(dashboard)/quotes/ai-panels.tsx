@@ -11,9 +11,22 @@ type Notify = (text: string, type?: "success" | "error") => void;
 const inputCls = "w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm focus:outline-none focus:border-blue-500";
 
 export function SourceTag({ source }: { source: string }) {
+  const norm = (source || "").toLowerCase();
+  const label =
+    norm === "ollama"
+      ? "Local Ollama"
+      : norm === "local" || norm === "openai_compatible"
+        ? "Local LLM"
+        : norm === "gemini"
+          ? "Gemini"
+          : "Data-driven";
+  const cls =
+    norm === "ollama" || norm === "local" || norm === "openai_compatible"
+      ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+      : "text-slate-500 border-hairline";
   return (
-    <span className="text-[10px] font-medium text-slate-500 uppercase border border-hairline rounded px-1.5 py-0.5">
-      {source === "gemini" ? "Gemini" : "Data-driven"}
+    <span className={`text-[10px] font-medium uppercase border rounded px-1.5 py-0.5 ${cls}`}>
+      {label}
     </span>
   );
 }

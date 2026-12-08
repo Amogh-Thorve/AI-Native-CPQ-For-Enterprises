@@ -159,6 +159,16 @@ export default function QuotesPage() {
   const [view, setView] = useState<View>({ mode: "list" });
   const [notice, setNotice] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
+  useEffect(() => {
+    const qid = new URLSearchParams(window.location.search).get("quoteId");
+    if (qid) {
+      const parsed = Number(qid);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        setView({ mode: "detail", id: parsed });
+      }
+    }
+  }, []);
+
   const notify = (text: string, type: "success" | "error" = "success") => {
     setNotice({ text, type });
     setTimeout(() => setNotice(null), 5000);

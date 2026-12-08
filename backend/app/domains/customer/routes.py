@@ -1,6 +1,9 @@
+import csv
+import io
 import uuid
 from typing import List, Optional
 from fastapi import APIRouter, Depends, status, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.database import get_db
 from backend.app.domains.auth.dependencies import PermissionChecker, get_current_active_user
@@ -9,7 +12,7 @@ from backend.app.domains.customer.schemas import (
     CustomerCreate, CustomerRead, CustomerUpdate, CustomerListResponse,
     ContactCreate, ContactRead, ContactUpdate,
     CustomerAddressCreate, CustomerAddressRead, CustomerAddressUpdate,
-    CustomerAssignRequest
+    CustomerAssignRequest, CustomerAnalyticsResponse
 )
 from backend.app.domains.customer.services import CustomerService
 
@@ -94,13 +97,85 @@ async def salesforce_sync(
     return {"message": "Salesforce sync boundary validation passed."}
 
 
-@router.get("/analytics", status_code=status.HTTP_200_OK)
+@router.get("/analytics", response_model=CustomerAnalyticsResponse, status_code=status.HTTP_200_OK)
 async def customer_analytics(
+    days: Optional[int] = Query(None, ge=1, le=3650, description="Optional trailing day window for quotes/orders/new accounts"),
+    customer_status: Optional[str] = Query(None, alias="status", description="Filter by customer status"),
+    customer_type: Optional[str] = Query(None, description="Filter by customer type"),
+    industry: Optional[str] = Query(None, description="Filter by industry"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(PermissionChecker("customer.analytics"))
 ):
-    """Customer analytics endpoint boundary."""
-    return {"message": "Customer analytics boundary validation passed."}
+    """Live customer portfolio, revenue, pipeline, and engagement analytics."""
+    service = CustomerService(db)
+    return await service.get_analytics(
+        tenant_id=_tenant(current_user),
+        days=days,
+        status=customer_status,
+        customer_type=customer_type,
+        industry=industry,
+        current_user=current_user,
+    )
+
+
+@router.get("/analytics/export", status_code=status.HTTP_200_OK)
+async def export_customer_analytics_csv(
+    days: Optional[int] = Query(None, ge=1, le=3650),
+    customer_status: Optional[str] = Query(None, alias="status"),
+    customer_type: Optional[str] = Query(None),
+    industry: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("customer.analytics")),
+):
+    """Export filtered top-customer analytics breakdown as a CSV download."""
+    service = CustomerService(db)
+    report = await service.get_analytics(
+        tenant_id=_tenant(current_user),
+        days=days,
+        status=customer_status,
+        customer_type=customer_type,
+        industry=industry,
+        current_user=current_user,
+    )
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow([
+        "Customer Number",
+        "Customer Name",
+        "Industry",
+        "Status",
+        "Type",
+        "Contacts",
+        "Quotes",
+        "Open Pipeline",
+        "Won Revenue",
+        "Orders",
+        "Orders Value",
+        "Last Quote At",
+    ])
+    for item in report.top_customers:
+        writer.writerow([
+            item.customer_number,
+            item.name,
+            item.industry or "",
+            item.status,
+            item.customer_type,
+            item.contacts_count,
+            item.quote_count,
+            f"{item.open_pipeline:.2f}",
+            f"{item.won_revenue:.2f}",
+            item.orders_count,
+            f"{item.orders_value:.2f}",
+            item.last_quote_at.isoformat() if item.last_quote_at else "",
+        ])
+
+    buffer.seek(0)
+    return StreamingResponse(
+        iter([buffer.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="customer-analytics.csv"'},
+    )
 
 
 # -------------------------------------------------------

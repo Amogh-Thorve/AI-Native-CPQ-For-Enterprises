@@ -4,6 +4,12 @@ from typing import List, Optional
 class AIStatusResponse(BaseModel):
     gemini_configured: bool
     model: str
+    provider: str = "rules"
+    local_ollama_ready: bool = False
+    local_models: List[str] = []
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    indexed_documents: int = 0
+    web_search_enabled: bool = True
 
 class CustomerSummaryRequest(BaseModel):
     customer_id: int

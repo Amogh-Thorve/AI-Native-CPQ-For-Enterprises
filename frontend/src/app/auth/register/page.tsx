@@ -6,6 +6,7 @@ import { z } from "zod";
 import Link from "next/link";
 import { Loader2, AlertCircle, CheckCircle2 } from "lucide-react";
 import { useRegister } from "@/hooks/useAuth";
+import { errorMessage } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { UserRole } from "@/types/auth";
 
@@ -66,8 +67,7 @@ export default function RegisterPage() {
           <div className="flex items-center gap-3 px-4 py-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700">
             <AlertCircle size={16} className="shrink-0 text-rose-600" />
             <span>
-              {(register.error as { detail?: string }).detail ??
-                "Registration failed. Please try again."}
+              {errorMessage(register.error, "Registration failed. Please try again.")}
             </span>
           </div>
         )}

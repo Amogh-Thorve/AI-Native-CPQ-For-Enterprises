@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-2.5-flash"
 
     # LLM orchestrator. "none" disables the quote assistant (endpoint returns 503).
+    # ollama: local Ollama server at OLLAMA_BASE_URL with OLLAMA_MODEL (free, fast, GPU-accelerated).
     # gemini: uses GEMINI_API_KEY and GEMINI_MODEL. openai_compatible: any server speaking /chat/completions
     # (Ollama, vLLM, LM Studio), at LLM_BASE_URL with model LLM_MODEL.
     LLM_PROVIDER: str = "none"
@@ -52,6 +53,11 @@ class Settings(BaseSettings):
     CONFIG_SOLVER: str = "rules"
     LLM_MODEL: str = ""
     LLM_BASE_URL: str = ""
+    OLLAMA_BASE_URL: str = "http://localhost:11434/v1"
+    OLLAMA_MODEL: str = "qwen2.5:3b"
+    LLM_AUTO_FALLBACK: bool = True
+    EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
+    WEB_SEARCH_ENABLED: bool = True
 
     # Company branding used on client-facing proposals
     COMPANY_NAME: str = "Enterprise CPQ"

@@ -14,7 +14,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from backend.app.core.exceptions import CPQException
-from backend.app.domains.ai.tools.definitions import TOOL_BY_NAME, TOOLS, ToolContext, ToolError, Tool
+from backend.app.domains.ai.tools.definitions import (
+    EXTENDED_TOOL_BY_NAME,
+    EXTENDED_TOOLS,
+    TOOL_BY_NAME,
+    TOOLS,
+    ToolContext,
+    ToolError,
+    Tool,
+)
 from backend.app.domains.ai.tools.masking import mask_fields, user_permissions
 from backend.app.domains.ai.tools.policy import AllowAllPolicy, PolicyChecker
 from backend.app.domains.auth.models import Role, User
@@ -38,6 +46,7 @@ class ToolExecutor:
     db: AsyncSession
     enforce_policy: bool = True
     mask_outputs: bool = True
+    include_extended_tools: bool = False
     policy_checker: Optional[PolicyChecker] = None
     trace: List[TraceEntry] = field(default_factory=list)
 
@@ -62,6 +71,7 @@ class ToolExecutor:
 
     def json_schemas(self) -> List[Dict[str, Any]]:
         """Function-calling schemas for every tool, generated from the input models."""
+        active_tools = EXTENDED_TOOLS if self.include_extended_tools else TOOLS
         return [
             {
                 "type": "function",
@@ -71,13 +81,14 @@ class ToolExecutor:
                     "parameters": t.input_model.model_json_schema(),
                 },
             }
-            for t in TOOLS
+            for t in active_tools
         ]
 
     async def call(self, name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         started = time.perf_counter()
         args = dict(args or {})
-        tool = TOOL_BY_NAME.get(name)
+        registry = EXTENDED_TOOL_BY_NAME if self.include_extended_tools else TOOL_BY_NAME
+        tool = registry.get(name)
         if tool is None:
             return self._finish(name, args, started, None, "UNKNOWN_TOOL", f"Unknown tool '{name}'.")
 

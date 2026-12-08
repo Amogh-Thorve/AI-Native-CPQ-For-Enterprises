@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import Link from "next/link";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Users,
@@ -108,6 +109,18 @@ export default function CustomersPage() {
   // Note text state
   const [noteText, setNoteText] = useState("");
   const [sessionNotes, setSessionNotes] = useState<Record<number, { id: number; text: string; date: string }[]>>({});
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const idParam = params.get("customerId");
+    if (idParam) {
+      const parsed = Number(idParam);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        setSelectedCustomerId(parsed);
+        setActiveTab("overview");
+      }
+    }
+  }, []);
 
   useEffect(() => {
     const handler = setTimeout(() => {
@@ -368,14 +381,15 @@ export default function CustomersPage() {
               </Button>
             )}
             {canViewAnalytics && (
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<BarChart3 size={14} />}
-                onClick={() => alert("Analytics Dashboard (Coming Soon)")}
-              >
-                Analytics
-              </Button>
+              <Link href="/customers/analytics">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<BarChart3 size={14} />}
+                >
+                  Analytics
+                </Button>
+              </Link>
             )}
             {canCreate && (
               <Button

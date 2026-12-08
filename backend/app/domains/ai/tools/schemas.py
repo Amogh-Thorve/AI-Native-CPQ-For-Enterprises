@@ -182,3 +182,38 @@ class QuoteOut(BaseModel):
     total_amount: Decimal
     margin_percentage: Optional[Decimal] = None
     items: List[LineOut] = Field(default_factory=list)
+
+
+class HybridRetrieveIn(_In):
+    query: str = Field(min_length=1, max_length=300)
+    top_k: int = Field(default=6, ge=1, le=15)
+
+
+class HybridHitOut(BaseModel):
+    entity_type: str
+    entity_id: int
+    title: str
+    snippet: str
+    href: str
+    score: float
+    signals: List[str] = Field(default_factory=list)
+
+
+class HybridRetrieveOut(BaseModel):
+    hits: List[HybridHitOut] = Field(default_factory=list)
+
+
+class WebSearchIn(_In):
+    query: str = Field(min_length=2, max_length=240)
+    max_results: int = Field(default=3, ge=1, le=5)
+
+
+class WebHitOut(BaseModel):
+    title: str
+    domain: str
+    url: str
+    snippet: str
+
+
+class WebSearchOut(BaseModel):
+    results: List[WebHitOut] = Field(default_factory=list)

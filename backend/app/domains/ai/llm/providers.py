@@ -7,7 +7,7 @@ schema under a different envelope, so the Gemini provider converts them.
 import json
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Protocol, Sequence
+from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Sequence
 
 import httpx
 
@@ -161,6 +161,37 @@ class OpenAICompatibleProvider:
             model_version=str(data.get("model") or self._model), latency_ms=latency,
         )
 
+    async def generate_stream(
+        self, messages: Sequence[Message], *, temperature: float = 0.2, max_tokens: int = 900
+    ) -> AsyncIterator[str]:
+        """Streams assistant text deltas via OpenAI-compatible SSE."""
+        body: Dict[str, Any] = {
+            "model": self._model,
+            "messages": [self._message(m) for m in messages],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
+                async with client.stream("POST", self._url, json=body, headers=self._headers) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(payload)
+                        except json.JSONDecodeError:
+                            continue
+                        delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content")
+                        if delta:
+                            yield delta
+        except Exception as exc:
+            raise ProviderError(f"Model stream call failed: {type(exc).__name__}") from exc
+
     @staticmethod
     def _message(m: Message) -> Dict[str, Any]:
         if m.role == "tool":
@@ -172,6 +203,33 @@ class OpenAICompatibleProvider:
                 for tc in m.tool_calls
             ]
         return out
+
+
+class OllamaProvider(OpenAICompatibleProvider):
+    """Local Ollama provider speaking OpenAI-compatible /v1/chat/completions."""
+    name = "ollama"
+
+    def __init__(self, base_url: str = "http://localhost:11434/v1", model: str = "qwen2.5:3b",
+                 timeout: float = 120.0, transport: Optional[httpx.AsyncBaseTransport] = None):
+        super().__init__(base_url=base_url, model=model, api_key="", timeout=timeout, transport=transport)
+
+
+def _ollama_root(base_url: str) -> str:
+    clean = base_url.rstrip("/")
+    return clean[:-3] if clean.endswith("/v1") else clean
+
+
+async def check_ollama_models(base_url: str = "http://localhost:11434/v1", timeout: float = 1.0) -> List[str]:
+    """Return locally pulled Ollama model names, or [] if Ollama is unreachable."""
+    root = _ollama_root(base_url)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.get(f"{root}/api/tags")
+            r.raise_for_status()
+            data = r.json()
+            return [str(m.get("name", "")) for m in (data.get("models") or []) if m.get("name")]
+    except Exception:
+        return []
 
 
 # ─── Scripted mock (tests only) ─────────────────────────────────────────────
@@ -201,6 +259,8 @@ def build_provider(provider: str, *, api_key: str, model: str, base_url: str) ->
         if not api_key:
             raise ProviderError("LLM_PROVIDER=gemini needs GEMINI_API_KEY.")
         return GeminiProvider(api_key=api_key, model=model)
+    if provider == "ollama":
+        return OllamaProvider(base_url=base_url or "http://localhost:11434/v1", model=model or "qwen2.5:3b")
     if provider == "openai_compatible":
         if not base_url:
             raise ProviderError("LLM_PROVIDER=openai_compatible needs LLM_BASE_URL.")

@@ -167,3 +167,102 @@ class CustomerSearchParams(BaseModel):
 class CustomerAssignRequest(BaseModel):
     owner_id: uuid.UUID
 
+
+# ----------------------------------------------------
+# Customer Analytics Schemas
+# ----------------------------------------------------
+class CustomerStatusBreakdown(BaseModel):
+    status: str
+    count: int
+    percentage: float
+
+
+class CustomerTypeBreakdown(BaseModel):
+    customer_type: str
+    count: int
+    percentage: float
+
+
+class IndustryAnalyticsItem(BaseModel):
+    industry: str
+    customer_count: int
+    open_pipeline: float
+    won_revenue: float
+
+
+class CountryAnalyticsItem(BaseModel):
+    country: str
+    customer_count: int
+
+
+class MonthlyCustomerPoint(BaseModel):
+    month: str  # YYYY-MM
+    new_customers: int
+    won_revenue: float
+    quotes_created: int
+
+
+class TopCustomerAnalyticsItem(BaseModel):
+    id: int
+    customer_number: str
+    name: str
+    industry: Optional[str] = None
+    status: str
+    customer_type: str
+    contacts_count: int
+    quote_count: int
+    open_pipeline: float
+    won_revenue: float
+    orders_count: int
+    orders_value: float
+    last_quote_at: Optional[datetime] = None
+
+
+class CustomerAttentionItem(BaseModel):
+    id: int
+    customer_number: str
+    name: str
+    status: str
+    industry: Optional[str] = None
+    reason: str
+    open_pipeline: float
+    quote_count: int
+    contacts_count: int
+
+
+class CustomerAnalyticsFilters(BaseModel):
+    days: Optional[int] = None
+    status: Optional[str] = None
+    customer_type: Optional[str] = None
+    industry: Optional[str] = None
+
+
+class CustomerAnalyticsResponse(BaseModel):
+    total_customers: int
+    active_customers: int
+    prospect_customers: int
+    inactive_customers: int
+    archived_customers: int
+    new_customers_this_month: int
+    new_customers_last_month: int
+    new_customers_in_window: int
+    total_contacts: int
+    customers_with_contacts: int
+    contact_coverage_percent: float
+    total_open_pipeline: float
+    total_won_revenue: float
+    total_orders_value: float
+    total_orders_count: int
+    total_quotes_count: int
+    average_deal_size: Optional[float] = None
+    quote_win_rate_percent: Optional[float] = None
+    available_industries: List[str] = []
+    by_status: List[CustomerStatusBreakdown] = []
+    by_type: List[CustomerTypeBreakdown] = []
+    by_industry: List[IndustryAnalyticsItem] = []
+    by_country: List[CountryAnalyticsItem] = []
+    monthly: List[MonthlyCustomerPoint] = []
+    top_customers: List[TopCustomerAnalyticsItem] = []
+    attention_accounts: List[CustomerAttentionItem] = []
+    applied_filters: CustomerAnalyticsFilters
+

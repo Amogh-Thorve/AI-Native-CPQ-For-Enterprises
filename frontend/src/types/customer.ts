@@ -100,3 +100,99 @@ export interface CustomerListResponse {
   page_size: number;
   pages: number;
 }
+
+export interface CustomerStatusBreakdown {
+  status: string;
+  count: number;
+  percentage: number;
+}
+
+export interface CustomerTypeBreakdown {
+  customer_type: string;
+  count: number;
+  percentage: number;
+}
+
+export interface IndustryAnalyticsItem {
+  industry: string;
+  customer_count: number;
+  open_pipeline: number;
+  won_revenue: number;
+}
+
+export interface CountryAnalyticsItem {
+  country: string;
+  customer_count: number;
+}
+
+export interface MonthlyCustomerPoint {
+  month: string;
+  new_customers: number;
+  won_revenue: number;
+  quotes_created: number;
+}
+
+export interface TopCustomerAnalyticsItem {
+  id: number;
+  customer_number: string;
+  name: string;
+  industry?: string | null;
+  status: string;
+  customer_type: string;
+  contacts_count: number;
+  quote_count: number;
+  open_pipeline: number;
+  won_revenue: number;
+  orders_count: number;
+  orders_value: number;
+  last_quote_at?: string | null;
+}
+
+export interface CustomerAttentionItem {
+  id: number;
+  customer_number: string;
+  name: string;
+  status: string;
+  industry?: string | null;
+  reason: string;
+  open_pipeline: number;
+  quote_count: number;
+  contacts_count: number;
+}
+
+export interface CustomerAnalyticsFilters {
+  days?: number | null;
+  status?: string | null;
+  customer_type?: string | null;
+  industry?: string | null;
+}
+
+export interface CustomerAnalyticsResponse {
+  total_customers: number;
+  active_customers: number;
+  prospect_customers: number;
+  inactive_customers: number;
+  archived_customers: number;
+  new_customers_this_month: number;
+  new_customers_last_month: number;
+  new_customers_in_window: number;
+  total_contacts: number;
+  customers_with_contacts: number;
+  contact_coverage_percent: number;
+  total_open_pipeline: number;
+  total_won_revenue: number;
+  total_orders_value: number;
+  total_orders_count: number;
+  total_quotes_count: number;
+  average_deal_size?: number | null;
+  quote_win_rate_percent?: number | null;
+  available_industries: string[];
+  by_status: CustomerStatusBreakdown[];
+  by_type: CustomerTypeBreakdown[];
+  by_industry: IndustryAnalyticsItem[];
+  by_country: CountryAnalyticsItem[];
+  monthly: MonthlyCustomerPoint[];
+  top_customers: TopCustomerAnalyticsItem[];
+  attention_accounts: CustomerAttentionItem[];
+  applied_filters: CustomerAnalyticsFilters;
+}

@@ -43,10 +43,18 @@ async function request<T>(
     headers["Authorization"] = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw {
+      detail: `Unable to reach the server (${API_BASE}). Please make sure the backend is running.`,
+      error_code: "NETWORK_ERROR",
+    } satisfies APIError;
+  }
 
   if (!response.ok) {
     const error: APIError = await response.json().catch(() => ({
